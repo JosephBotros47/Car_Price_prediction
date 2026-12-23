@@ -1,5 +1,10 @@
+"""Run with python -m streamlit run app.py"""
 from base64 import b64encode
 from pathlib import Path
+from datetime import datetime, timezone
+from urllib.request import urlopen
+from math import ceil, floor, isfinite
+import json
 import streamlit as st
 
 # Exact fitted Lasso weights from car_prediction_model.pkl, in feature_names_in_ order.
@@ -14,6 +19,21 @@ WEIGHTS = (0.4428980258571321, 0.47473675255766495, -3.584058147940851e-06,
 def predict(year, price, km, fuel, seller, gear, owners):
     row = (year, price, km, FUEL[fuel], SELLER[seller], GEAR[gear], owners)
     return sum(x * w for x, w in zip(row, WEIGHTS)) - 890.7467735084247
+
+
+LAKH = 100_000
+ARABIC = str.maketrans("0123456789,.%", "٠١٢٣٤٥٦٧٨٩٬٫٪")
+
+
+def amount(number):
+    return f"{number:,.0f}".translate(ARABIC)
+
+
+def parse_price(raw):
+    digits = raw.strip().replace("٬", "").replace(",", "").replace(" ", "")
+    if digits.isdecimal() and len(digits) <= 10:
+        return int(digits)
+    return 0
 
 
 STYLE = """
@@ -38,7 +58,7 @@ background:#f5f4ef!important;color:#282c2b!important;-webkit-text-fill-color:#28
 .sheet{background:linear-gradient(150deg,#464b4c,#272b2d 80%);color:#fffaf0;border-radius:22px;padding:26px}
 .sheet .kicker,.sheet .unit{color:#d1d3cd}
 .unit{font:14px/1.5 Arial}
-.price{font:normal clamp(48px,6vw,78px)/1.15 Georgia;letter-spacing:-2px;margin-top:8px}
+.price{font:normal clamp(34px,5vw,58px)/1.35 Arial;letter-spacing:0;text-align:right;direction:ltr;overflow-wrap:anywhere;margin-top:8px}
 .line{padding:12px 0;border-top:1px solid #ffffff30;font-size:14px;gap:8px}
 .line span{color:#c7cbc9}
 .sheet img{display:block;width:100%;margin:10px auto 18px}
@@ -76,6 +96,21 @@ CAR = """
 </svg>"""
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def exchange_rate():
+    try:
+        with urlopen("https://open.er-api.com/v6/latest/INR", timeout=3) as response:
+            data = json.load(response)
+        rate = float(data["rates"]["EGP"])
+        if data["base_code"] != "INR" or not isfinite(rate) or rate <= 0:
+            raise ValueError("Invalid exchange rate")
+        date = datetime.fromtimestamp(data["time_last_update_unix"], timezone.utc)
+        return rate, date.strftime("%d/%m/%Y"), False
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        # Wise INR to EGP reference, 23 December 2026.
+        return 0.580001, "23/12/2026", True
+
+
 def reset():
     for key in ("year", "price", "km", "fuel", "seller", "gear", "owners"):
         st.session_state.pop(key, None)
@@ -87,39 +122,51 @@ def main():
     st.html("""<div class="brand">Motora<small>Car price prediction</small></div>
     <div class="title">Estimate your car’s <i>resale value.</i></div>
     <div class="note">Change a detail to update the estimate. The model covers years 2003–2018.</div>""")
+    rate, date, fallback = exchange_rate()
+    scale = LAKH * rate
+    low, high = ceil(0.32 * scale), floor(92.60 * scale)
     left, right = st.columns([1.16, 1], gap="medium")
     with left, st.container(key="details"):
         st.html('<div class="kicker">Vehicle details</div>')
         a, b = st.columns(2)
         year = a.selectbox("Model year", range(2018, 2002, -1), index=3, key="year")
-        price = b.number_input("Price when new", 0.32, 92.60, 8.50, 0.1, key="price")
+        raw = b.text_input("سعر الزيرو (ج.م)", amount(8.5 * scale), key="price", max_chars=18)
+        egp = parse_price(raw)
+        price = egp / scale
         km = st.number_input("Mileage (km)", 500, 500000, 32000, 500, key="km")
         a, b = st.columns(2)
         fuel = a.selectbox("Fuel type", list(FUEL), key="fuel")
         gear = b.selectbox("Transmission", list(GEAR), key="gear")
         seller = a.selectbox("Seller", list(SELLER), key="seller")
         owners = b.selectbox("Previous owners", [0, 1, 2, 3], key="owners")
-        st.caption("Use the dataset’s price scale (0.32–92.60). The notebook does not specify a currency.")
+        st.caption(f"أدخل السعر بالجنيه المصري من {amount(low)} إلى {amount(high)} من غير كسور.")
         st.button("Reset to example", on_click=reset, width="stretch")
     with right:
+        if not low <= egp <= high:
+            st.error(f"أدخل سعرًا صحيحًا بين {amount(low)} و{amount(high)} جنيه مصري.")
+            st.stop()
         value = predict(year, price, km, fuel, seller, gear, owners)
-        valid = value >= 0.005
-        result = f"{value:,.2f}" if valid else "—"
-        unit = "Same units as the new price" if valid else "No usable estimate for these details"
-        ratio = f"{100 * value / price:.1f}%" if valid else "—"
-        st.html(f"""<div class="sheet"><div class="kicker">Estimated resale price</div>
+        valid = value * scale >= 0.5
+        result = amount(value * scale) if valid else "—"
+        unit = "جنيه مصري" if valid else "تعذّر تقدير السعر بهذه البيانات"
+        ratio = f"{100 * value / price:.1f}%".translate(ARABIC) if valid else "—"
+        st.html(f"""<div class="sheet" dir="rtl"><div class="kicker" style="letter-spacing:0;font-size:16px">سعر إعادة البيع المتوقع</div>
         <div class="price">{result}</div><div class="unit">{unit}</div><img alt="Silver coupe" src="data:image/svg+xml;base64,{b64encode(CAR.encode()).decode()}">
-        <div class="line"><span>Vehicle</span>{year} · {fuel} · {gear}</div>
-        <div class="line"><span>Mileage</span>{km:,} km</div>
-        <div class="line"><span>Share of new price</span>{ratio}</div></div>""")
+        <div class="line"><span>سعر الزيرو</span>{amount(egp)} ج.م</div>
+        <div class="line"><span>المسافة</span>{amount(km)} كم</div>
+        <div class="line"><span>نسبة السعر للزيرو</span>{ratio}</div></div>""")
         if not valid:
             st.warning("The model returned a non-positive or near-zero price. Check the inputs.")
         elif value > price:
             st.warning("The estimate exceeds the new price. Treat this result with caution.")
-        st.caption("Historical model estimate only. Condition, make and current market prices are not included.")
+        st.caption("التقدير مبني على بيانات هندية تاريخية وقد يختلف عن سعر السوق المصري.")
+    source = ("سعر احتياطي لتعذّر الاتصال · [Wise](https://wise.com/in/currency-converter/inr-to-egp-rate/history)"
+              if fallback else "[Rates By Exchange Rate API](https://www.exchangerate-api.com)")
+    st.caption(f"١ روبية هندية = {rate:.6f} جنيه مصري · {date.translate(ARABIC)} · {source}".replace(f"{rate:.6f}", f"{rate:.6f}".translate(ARABIC)))
     with st.expander("Model performance & data"):
         st.write("Lasso regression · α = 0.1 · 240 training records · 61 test records")
-        st.write("Test R² = 0.858  ·  RMSE = 1.616 price units  ·  MSE = 2.610 squared units")
+        st.write(f"Test R² = 0.858  ·  RMSE ≈ {amount(1.6156436117415014 * scale)} EGP  ·  MSE = 2.610 lakh²")
+        st.caption("الرسوم الأصلية بوحدة اللاك الهندي، وكل لاك يساوي ١٠٠٬٠٠٠ روبية.")
         st.caption("Previous owners has zero weight in this model. Only two records use CNG. The dataset contains no examples with exactly two previous owners.")
         folder = Path(__file__).resolve().parent
         for name, caption in [("car_price_evaluation.webp", "Notebook evaluation. The lower-right chart duplicates R². Use the MSE above."),
